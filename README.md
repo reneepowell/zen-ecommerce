@@ -57,6 +57,18 @@ Mutations are read-modify-write against one JSON blob, not per-field atomic ops.
 Two writes in the same millisecond could interleave — acceptable for a demo
 driven by one agent and one presenter.
 
+### Daily production check
+
+`vercel.json` schedules `GET /api/cron/daily-demo` once per day at 14:00 UTC.
+The route reads Carol's record and performs an isolated Redis
+write/read/delete probe; it never changes points, wallet balances, or activity
+history. The latest successful result appears as `lastDailyCheck` in
+`GET /api/health` and is also visible in Vercel's Cron Jobs logs.
+
+Set a random `CRON_SECRET` in Vercel to authenticate scheduled invocations.
+Vercel automatically sends it as a Bearer token. Without one, the endpoint only
+accepts requests carrying Vercel Cron's `vercel-cron/1.0` user agent.
+
 ## Demo profiles
 
 | Name | `user_id` | Points | Wallet | Tier | Joined |

@@ -1,5 +1,5 @@
 import { ok, preflight } from "@/lib/api";
-import { storageMode } from "@/lib/db";
+import { getLastDailyStorageCheck, storageMode } from "@/lib/db";
 import { jwtConfig, jwtConfigProblem } from "@/lib/zendesk-jwt";
 
 export const dynamic = "force-dynamic";
@@ -13,11 +13,13 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const storage = storageMode();
   const problem = jwtConfigProblem();
+  const lastDailyCheck = await getLastDailyStorageCheck().catch(() => null);
 
   return ok({
     ok: true,
     storage,
     durable: storage === "redis",
+    lastDailyCheck,
     hint:
       storage === "redis"
         ? "Writes persist across instances and restarts."

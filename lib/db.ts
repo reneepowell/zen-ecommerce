@@ -27,6 +27,7 @@ export { DEFAULT_CUSTOMER_ID, POINTS_GOAL, VIP_SPEND_GOAL };
  */
 
 const REDIS_KEY = "zen:customers:v1";
+const LAST_DAILY_CHECK_KEY = "zen:cron:last-daily-check";
 
 function redisClient(): Redis | null {
   const url = process.env.KV_REST_API_URL ?? process.env.UPSTASH_REDIS_REST_URL;
@@ -38,6 +39,59 @@ function redisClient(): Redis | null {
 /** Which backend is active, for the /api/health readout. */
 export function storageMode(): "redis" | "memory" {
   return redisClient() ? "redis" : "memory";
+}
+
+export interface DailyStorageCheck {
+  at: string;
+  storage: "redis" | "memory";
+  customerId: string;
+  points: number;
+  wallet: number;
+  readWriteProbe: "passed" | "skipped";
+}
+
+/**
+ * Exercises Redis without touching demo balances. The temporary key proves a
+ * complete write/read/delete round trip, while reading Carol proves the real
+ * customer dataset is still available. The last successful result is retained
+ * so /api/health can show when the scheduled check last ran.
+ */
+export async function runDailyStorageCheck(): Promise<DailyStorageCheck> {
+  const customer = await getCustomer(DEFAULT_CUSTOMER_ID);
+  if (!customer) throw new Error(`Customer ${DEFAULT_CUSTOMER_ID} is missing.`);
+
+  const redis = redisClient();
+  const result: DailyStorageCheck = {
+    at: new Date().toISOString(),
+    storage: redis ? "redis" : "memory",
+    customerId: customer.id,
+    points: customer.points,
+    wallet: customer.wallet,
+    readWriteProbe: redis ? "passed" : "skipped",
+  };
+
+  if (!redis) return result;
+
+  const probeKey = `zen:cron:probe:${crypto.randomUUID()}`;
+  const marker = crypto.randomUUID();
+
+  try {
+    await redis.set(probeKey, marker, { ex: 60 });
+    const stored = await redis.get<string>(probeKey);
+    if (stored !== marker) throw new Error("Redis probe returned a different value.");
+    await redis.del(probeKey);
+    await redis.set(LAST_DAILY_CHECK_KEY, result);
+    return result;
+  } finally {
+    // Best-effort cleanup if the read or retained-result write failed.
+    await redis.del(probeKey).catch(() => undefined);
+  }
+}
+
+export async function getLastDailyStorageCheck(): Promise<DailyStorageCheck | null> {
+  const redis = redisClient();
+  if (!redis) return null;
+  return redis.get<DailyStorageCheck>(LAST_DAILY_CHECK_KEY);
 }
 
 const globalStore = globalThis as typeof globalThis & {
