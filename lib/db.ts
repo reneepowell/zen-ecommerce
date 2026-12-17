@@ -20,20 +20,19 @@ export { DEFAULT_CUSTOMER_ID, POINTS_GOAL, VIP_SPEND_GOAL };
  * - **In-memory**, kept on `globalThis` so it survives dev hot reloads. Fine for
  *   local development and resets whenever the process restarts.
  *
- * Mutations are read-modify-write against a single JSON blob rather than
- * per-field atomic ops, so concurrent writes are serialized with a Redis lock —
- * see applyUpdate. Keeping one blob makes the whole store trivially
- * inspectable, which is worth more here than per-field atomicity.
+ * Mutations compare the current Redis value before replacing the customer
+ * snapshot. The same operation can persist an order receipt with the balance
+ * and activity update.
  */
 
 const REDIS_KEY = "zen:customers:v1";
 const LAST_DAILY_CHECK_KEY = "zen:cron:last-daily-check";
 
-function redisClient(): Redis | null {
+function redisClient(automaticDeserialization = true): Redis | null {
   const url = process.env.KV_REST_API_URL ?? process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN ?? process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !token) return null;
-  return new Redis({ url, token });
+  return new Redis({ url, token, automaticDeserialization });
 }
 
 /** Which backend is active, for the /api/health readout. */
@@ -112,9 +111,8 @@ async function readAll(): Promise<Customer[]> {
     const stored = await redis.get<Customer[]>(REDIS_KEY);
     if (Array.isArray(stored) && stored.length > 0) return stored;
 
-    // First run against a fresh Redis: plant the seed.
     const fresh = seed();
-    await redis.set(REDIS_KEY, fresh);
+    if (stored === null) await redis.set(REDIS_KEY, fresh, { nx: true });
     return fresh;
   } catch (error) {
     // Never take the demo down over a storage hiccup; degrade to memory.
@@ -176,83 +174,129 @@ export interface UpdateResult {
   previous: number;
 }
 
-/** Unguarded read-modify-write. Correct only when nothing else can write. */
-async function applyUpdateUnlocked(
-  wanted: string,
-  mutate: (customer: Customer) => { previous: number; delta: number },
-): Promise<UpdateResult | undefined> {
-  const customers = await readAll();
-  const target = customers.find((c) => c.id === wanted);
-  if (!target) return undefined;
+type BalanceMutation = (customer: Customer) => { previous: number; delta: number };
 
-  const { previous, delta } = mutate(target);
-  await writeAll(customers);
-  return { customer: clone(target), delta, previous };
+function updateCustomer(
+  customers: Customer[],
+  id: string,
+  mutate: BalanceMutation,
+): UpdateResult | undefined {
+  const customer = customers.find((record) => record.id === id);
+  if (!customer) return undefined;
+
+  return { ...mutate(customer), customer: clone(customer) };
 }
 
-/**
- * Shared read-modify-write path for both balance fields.
- *
- * Plain read-then-write loses concurrent updates: two requests read the same
- * balance, both add to it, and the second write overwrites the first. Measured
- * at 4–5 lost writes out of 10 concurrent requests against the deployment.
- *
- * Serialized with a short-lived Redis lock. `SET NX` only succeeds for the first
- * caller, so whoever takes the lock does its read and write with no one else
- * interleaving; the rest wait their turn. The `PX` expiry means a crashed holder
- * can't wedge the store — the lock frees itself.
- *
- * An earlier attempt used an INCR'd version counter as a claim check, which was
- * worse than no guard at all (9–10 of 10 writes lost): every retry bumped the
- * counter, so contending writers invalidated each other forever.
- */
-const LOCK_KEY = "zen:customers:lock";
-const LOCK_TTL_MS = 5000;
-const LOCK_MAX_WAIT_MS = 4000;
-const LOCK_RETRY_MS = 40;
+const MAX_WRITE_ATTEMPTS = 16;
+// The hash tag keeps the receipt and the legacy customer key in the same Redis slot.
+const ORDER_RECEIPT_PREFIX = `{${REDIS_KEY}}:loyalty-credit:`;
+
+const COMMIT_CUSTOMERS = `
+  if (redis.call("GET", KEYS[1]) or "") ~= ARGV[1] then
+    return 0
+  end
+  if #KEYS == 1 then
+    redis.call("SET", KEYS[1], ARGV[2])
+  else
+    if redis.call("EXISTS", KEYS[2]) == 1 then
+      return 0
+    end
+    redis.call("MSET", KEYS[1], ARGV[2], KEYS[2], ARGV[3])
+  end
+  return 1
+`;
+
+function customerSnapshot(stored: string | null): Customer[] {
+  if (stored === null) return seed();
+
+  const customers = JSON.parse(stored);
+  if (!Array.isArray(customers) || customers.length === 0) throw new Error("Invalid customer snapshot");
+  return customers;
+}
+
+async function commitCustomers(
+  redis: Redis,
+  stored: string | null,
+  customers: Customer[],
+  receipt?: { key: string; previousBalance: number },
+): Promise<boolean> {
+  const keys = [REDIS_KEY];
+  const args = [stored ?? "", JSON.stringify(customers)];
+  if (receipt) {
+    keys.push(receipt.key);
+    args.push(String(receipt.previousBalance));
+  }
+  return (await redis.eval<string[], number>(COMMIT_CUSTOMERS, keys, args)) === 1;
+}
 
 async function applyUpdate(
   id: string,
-  mutate: (customer: Customer) => { previous: number; delta: number },
+  mutate: BalanceMutation,
 ): Promise<UpdateResult | undefined> {
   const wanted = id?.trim() || DEFAULT_CUSTOMER_ID;
-  const redis = redisClient();
+  const redis = redisClient(false);
 
-  // Single-process memory store: one event loop, so no interleaving to guard.
-  if (!redis) return applyUpdateUnlocked(wanted, mutate);
-
-  const deadline = Date.now() + LOCK_MAX_WAIT_MS;
-  let held = false;
-
-  try {
-    while (Date.now() < deadline) {
-      const acquired = await redis.set(LOCK_KEY, "1", { nx: true, px: LOCK_TTL_MS });
-      if (acquired) {
-        held = true;
-        break;
+  if (redis) {
+    try {
+      for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+        const stored = await redis.get<string>(REDIS_KEY);
+        const customers = customerSnapshot(stored);
+        const result = updateCustomer(customers, wanted, mutate);
+        if (!result || await commitCustomers(redis, stored, customers)) return result;
       }
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
-    }
-
-    if (!held) {
-      // Rather than drop the write, proceed unguarded: a slightly racy update
-      // beats telling the agent its credit failed.
-      console.warn("[db] lock wait timed out; applying update unguarded");
-    }
-
-    return await applyUpdateUnlocked(wanted, mutate);
-  } catch (error) {
-    console.error("[db] locked write failed, applying unguarded:", error);
-    return applyUpdateUnlocked(wanted, mutate);
-  } finally {
-    if (held) {
-      try {
-        await redis.del(LOCK_KEY);
-      } catch {
-        // Left to expire via PX; the next writer waits at most LOCK_TTL_MS.
-      }
+      console.error("[db] Redis update conflicted repeatedly, falling back to memory");
+    } catch (error) {
+      console.error("[db] Redis update failed, falling back to memory:", error);
     }
   }
+
+  return updateCustomer(memoryRead(), wanted, mutate);
+}
+
+export interface OrderCredit {
+  status: "credited" | "already_credited";
+  previousBalance: number;
+  balance: number;
+}
+
+export async function creditOrderPoints(
+  customerId: string,
+  orderNumber: string,
+  points: number,
+): Promise<OrderCredit | undefined> {
+  const redis = redisClient(false);
+  if (!redis) throw new Error("Durable storage is not configured");
+
+  // Independent of the limited Activity history and any dashboard balance reset.
+  const receiptKey = `${ORDER_RECEIPT_PREFIX}${customerId}:${orderNumber}`;
+  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+    const [stored, receipt] = await redis.mget<[string | null, string | null]>(REDIS_KEY, receiptKey);
+    const customers = customerSnapshot(stored);
+    const customer = customers.find((record) => record.id === customerId);
+    if (!customer) return undefined;
+    if (!Number.isSafeInteger(customer.points)) throw new Error("Invalid points balance");
+
+    if (receipt !== null) {
+      const previousBalance = Number(receipt);
+      if (!Number.isSafeInteger(previousBalance)) throw new Error("Invalid order receipt");
+      return { status: "already_credited", previousBalance, balance: customer.points };
+    }
+
+    const previousBalance = customer.points;
+    customer.points += points;
+    if (!Number.isSafeInteger(customer.points)) throw new Error("Invalid resulting points balance");
+    record(customer, {
+      label: `Order ${orderNumber} bonus points`,
+      points,
+      source: "webhook",
+    });
+
+    if (await commitCustomers(redis, stored, customers, { key: receiptKey, previousBalance })) {
+      return { status: "credited", previousBalance, balance: customer.points };
+    }
+  }
+
+  throw new Error("Concurrent updates prevented the order credit");
 }
 
 export function updatePoints(
@@ -305,14 +349,4 @@ export function updateWallet(
 /** Restores every profile to its seed values. Used by the demo drawer. */
 export async function resetStore(): Promise<void> {
   await writeAll(seed());
-
-  // Drop any held lock so a stuck writer can't restore a pre-reset balance.
-  const redis = redisClient();
-  if (redis) {
-    try {
-      await redis.del(LOCK_KEY);
-    } catch (error) {
-      console.error("[db] could not clear lock on reset:", error);
-    }
-  }
 }
