@@ -4,6 +4,8 @@ declare global {
   }
 }
 
+const PROFILE_STORAGE = "zen-ecommerce:messaging-profile";
+
 async function getMessagingToken(customerId: string, signal?: AbortSignal): Promise<string> {
   const response = await fetch(`/api/zendesk/token?id=${encodeURIComponent(customerId)}`, { signal });
   const data = response.ok ? await response.json() : null;
@@ -15,12 +17,12 @@ export async function authenticateSupportCustomer(customerId: string, signal?: A
   const zE = window.zE;
   if (!zE) throw new Error("Wait for the support chat to connect, then try again.");
 
+  zE("messenger", "hide");
   let initialToken: string | undefined = await getMessagingToken(customerId, signal);
   signal?.throwIfAborted();
-  try {
+  const previousCustomer = localStorage.getItem(PROFILE_STORAGE);
+  if (previousCustomer && previousCustomer !== customerId) {
     await zE("messenger", "logoutUser");
-  } catch {
-    // The widget may have no signed-in user yet.
   }
   signal?.throwIfAborted();
 
@@ -43,4 +45,7 @@ export async function authenticateSupportCustomer(customerId: string, signal?: A
       finish(error ? new Error("Could not sign in to the support chat.") : undefined);
     });
   });
+  signal?.throwIfAborted();
+  localStorage.setItem(PROFILE_STORAGE, customerId);
+  zE("messenger", "show");
 }

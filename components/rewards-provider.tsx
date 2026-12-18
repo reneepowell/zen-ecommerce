@@ -204,10 +204,10 @@ export function RewardsProvider({
     try {
       const conversationId = await new Promise<string>((resolve, reject) => {
         const timeout = window.setTimeout(() => reject(new Error("Chat took too long to start. Try again.")), 12000);
-        zE("messenger:get", "config", (config: { canUserCreateMoreConversations: boolean }) => {
-          if (!config.canUserCreateMoreConversations) {
+        zE("messenger", "fetchConversations", 0, (listError: { message?: string } | null) => {
+          if (listError) {
             window.clearTimeout(timeout);
-            reject(new Error("The support chat cannot create another conversation right now."));
+            reject(new Error(listError.message || "Could not load Carol’s support conversations."));
             return;
           }
           zE("messenger", "newConversation", {}, (error: { message?: string } | null, conversation?: { id: string }) => {
