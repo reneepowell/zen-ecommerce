@@ -12,6 +12,7 @@ import {
 import type { Customer, CustomerSummary, UpdateAction } from "@/lib/types";
 import { notifySupportOpened } from "@/lib/support-bus";
 import { formatMoney, formatPoints } from "@/lib/utils";
+import { authenticateSupportCustomer } from "@/lib/zendesk-widget";
 
 export interface Toast {
   id: number;
@@ -205,6 +206,7 @@ export function RewardsProvider({
     startingLoyaltyRun.current = true;
     setPending(true);
     try {
+      await authenticateSupportCustomer(LOYALTY_CUSTOMER);
       const conversationId = await new Promise<string>((resolve, reject) => {
         const timeout = window.setTimeout(() => reject(new Error("Chat took too long to start. Try again.")), 12000);
         zE("messenger", "newConversation", {}, (error: { message?: string } | null, conversation?: { id: string }) => {

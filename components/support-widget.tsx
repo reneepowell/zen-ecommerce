@@ -6,13 +6,7 @@ import { MessageCircle, Send, X } from "lucide-react";
 import { useRewards } from "./rewards-provider";
 import { notifySupportOpened, onOpenSupport } from "@/lib/support-bus";
 import { cn, formatMoney, formatPoints } from "@/lib/utils";
-
-declare global {
-  interface Window {
-    // The Zendesk snippet installs this; it's absent until the script loads.
-    zE?: (channel: string, command: string, ...args: unknown[]) => Promise<void> | void;
-  }
-}
+import { authenticateSupportCustomer } from "@/lib/zendesk-widget";
 
 /**
  * Support widget, pinned bottom-right.
@@ -51,34 +45,15 @@ function ZendeskWidget({ zendeskKey }: { zendeskKey: string }) {
   // whenever the demo switches profiles — otherwise the conversation would stay
   // attached to whoever was selected when the page first loaded.
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
 
     async function login() {
-      const zE = window.zE;
-      if (typeof zE !== "function") return;
-
-      // logoutUser clears the previous end user and their conversation history,
-      // so switching from Carol to Nancy doesn't leak Carol's thread.
       try {
-        await zE("messenger", "logoutUser");
-      } catch {
-        // No one was logged in yet — expected on first load.
+        await authenticateSupportCustomer(customerId, controller.signal);
+        if (!controller.signal.aborted) setSupportCustomer(customerId);
+      } catch (error) {
+        if (!controller.signal.aborted) console.warn("[zendesk] support chat sign-in failed:", error);
       }
-      if (cancelled) return;
-
-      zE("messenger", "loginUser", (callback: (jwt: string) => void) => {
-        // Zendesk calls this again on its own when the token expires, so fetch
-        // a fresh one here rather than reusing a captured value.
-        void fetch(`/api/zendesk/token?id=${encodeURIComponent(customerId)}`)
-          .then((response) => (response.ok ? response.json() : null))
-          .then((data) => {
-            if (data?.token) callback(data.token);
-            else console.warn("[zendesk] no JWT returned; staying anonymous");
-          })
-          .catch((error) => console.warn("[zendesk] token fetch failed:", error));
-      }, (error: unknown) => {
-        if (!cancelled) setSupportCustomer(error ? null : customerId);
-      });
     }
 
     // The snippet loads lazily, so zE may not exist yet on first render.
@@ -92,13 +67,13 @@ function ZendeskWidget({ zendeskKey }: { zendeskKey: string }) {
         }
       }, 300);
       return () => {
-        cancelled = true;
+        controller.abort();
         window.clearInterval(timer);
       };
     }
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [customerId, setSupportCustomer]);
 
