@@ -234,6 +234,7 @@ export function RewardsProvider({
       applyCustomer(data.customer, { announce: false });
       setIsLoyaltyRun(true);
       setError(null);
+      zE("messenger", "open");
       zE("messenger:ui", "navigation", { screen: "Conversation", options: { conversationId } });
       notifySupportOpened();
     } finally {
