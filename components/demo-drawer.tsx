@@ -94,17 +94,6 @@ export function DemoDrawer() {
   } = useRewards();
 
   const [open, setOpen] = useState(false);
-  const [loyaltyError, setLoyaltyError] = useState<string | null>(null);
-
-  async function launchLoyaltyRun() {
-    setLoyaltyError(null);
-    try {
-      await startLoyaltyRun();
-      setOpen(false);
-    } catch (error) {
-      setLoyaltyError(error instanceof Error ? error.message : "Could not start the loyalty run.");
-    }
-  }
 
   // Below `sm` there isn't room for both panels, so yield to the support widget.
   useEffect(
@@ -168,7 +157,7 @@ export function DemoDrawer() {
                 <button
                   type="button"
                   disabled={pending}
-                  onClick={() => void launchLoyaltyRun()}
+                  onClick={startLoyaltyRun}
                   className="w-full rounded-lg bg-smoke-600 px-3 py-2.5 text-xs font-semibold transition hover:bg-smoke-500 disabled:opacity-50"
                 >
                   Start loyalty run
@@ -183,7 +172,6 @@ export function DemoDrawer() {
                     End loyalty run
                   </button>
                 ) : null}
-                {loyaltyError ? <p role="alert" className="text-xs text-red-200">{loyaltyError}</p> : null}
               </div>
             ) : null}
 

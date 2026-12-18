@@ -12,7 +12,6 @@ import {
 import type { Customer, CustomerSummary, UpdateAction } from "@/lib/types";
 import { notifySupportOpened } from "@/lib/support-bus";
 import { formatMoney, formatPoints } from "@/lib/utils";
-import { authenticateSupportCustomer } from "@/lib/zendesk-widget";
 
 export interface Toast {
   id: number;
@@ -37,7 +36,7 @@ interface RewardsContextValue {
   simulateWebhook: () => Promise<void>;
   resetDemo: () => Promise<void>;
   isLoyaltyRun: boolean;
-  startLoyaltyRun: () => Promise<void>;
+  startLoyaltyRun: () => void;
   endLoyaltyRun: () => void;
   setSupportCustomer: (id: string | null) => void;
   dismissToast: (id: number) => void;
@@ -49,6 +48,7 @@ const RewardsContext = createContext<RewardsContextValue | null>(null);
 const POLL_MS = 2500;
 const LOYALTY_CUSTOMER = "carol_foster";
 const LOYALTY_RUN_STORAGE = "zen-ecommerce:loyalty-run";
+const LOYALTY_START_STORAGE = "zen-ecommerce:start-loyalty-run";
 
 export function RewardsProvider({
   initialCustomer,
@@ -176,10 +176,6 @@ export function RewardsProvider({
     };
   }, [activeId, applyCustomer]);
 
-  const setSupportCustomer = useCallback((id: string | null) => {
-    supportCustomerRef.current = id;
-  }, []);
-
   const endLoyaltyRun = useCallback(() => {
     if (!loyaltyRunRef.current) return;
     loyaltyRunRef.current = null;
@@ -197,7 +193,7 @@ export function RewardsProvider({
     setActiveId(id);
   }, [endLoyaltyRun]);
 
-  const startLoyaltyRun = useCallback(async () => {
+  const prepareLoyaltyConversation = useCallback(async () => {
     if (startingLoyaltyRun.current) return;
     const zE = window.zE;
     if (activeIdRef.current !== LOYALTY_CUSTOMER || supportCustomerRef.current !== LOYALTY_CUSTOMER || !zE) {
@@ -206,16 +202,22 @@ export function RewardsProvider({
     startingLoyaltyRun.current = true;
     setPending(true);
     try {
-      await authenticateSupportCustomer(LOYALTY_CUSTOMER);
       const conversationId = await new Promise<string>((resolve, reject) => {
         const timeout = window.setTimeout(() => reject(new Error("Chat took too long to start. Try again.")), 12000);
-        zE("messenger", "newConversation", {}, (error: { message?: string } | null, conversation?: { id: string }) => {
-          window.clearTimeout(timeout);
-          if (error || !conversation?.id) {
-            reject(new Error(error?.message || "Could not start a fresh support chat."));
+        zE("messenger:get", "config", (config: { canUserCreateMoreConversations: boolean }) => {
+          if (!config.canUserCreateMoreConversations) {
+            window.clearTimeout(timeout);
+            reject(new Error("The support chat cannot create another conversation right now."));
             return;
           }
-          resolve(conversation.id);
+          zE("messenger", "newConversation", {}, (error: { message?: string } | null, conversation?: { id: string }) => {
+            window.clearTimeout(timeout);
+            if (error || !conversation?.id) {
+              reject(new Error(error?.message || "Could not start a fresh support chat."));
+              return;
+            }
+            resolve(conversation.id);
+          });
         });
       });
       const response = await fetch("/api/customer/loyalty-run", {
@@ -244,6 +246,30 @@ export function RewardsProvider({
       setPending(false);
     }
   }, [applyCustomer]);
+
+  const setSupportCustomer = useCallback((id: string | null) => {
+    supportCustomerRef.current = id;
+    if (sessionStorage.getItem(LOYALTY_START_STORAGE) !== "1") return;
+
+    sessionStorage.removeItem(LOYALTY_START_STORAGE);
+    void prepareLoyaltyConversation().catch((error: unknown) => {
+      pushToast({
+        variant: "error",
+        title: "Could not start the loyalty run",
+        detail: error instanceof Error ? error.message : "Try starting the run again.",
+      });
+    });
+  }, [prepareLoyaltyConversation, pushToast]);
+
+  const startLoyaltyRun = useCallback(() => {
+    if (activeIdRef.current !== LOYALTY_CUSTOMER || startingLoyaltyRun.current) return;
+    // Reinitialize the widget before opening a new chat. Reusing its client
+    // after a previous conversation can attach the new chat to an anonymous user.
+    startingLoyaltyRun.current = true;
+    setPending(true);
+    sessionStorage.setItem(LOYALTY_START_STORAGE, "1");
+    window.location.reload();
+  }, []);
 
   /** Shared POST helper: mutates, applies the response, and toasts the delta. */
   const mutate = useCallback(

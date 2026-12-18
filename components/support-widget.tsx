@@ -52,7 +52,10 @@ function ZendeskWidget({ zendeskKey }: { zendeskKey: string }) {
         await authenticateSupportCustomer(customerId, controller.signal);
         if (!controller.signal.aborted) setSupportCustomer(customerId);
       } catch (error) {
-        if (!controller.signal.aborted) console.warn("[zendesk] support chat sign-in failed:", error);
+        if (!controller.signal.aborted) {
+          setSupportCustomer(null);
+          console.warn("[zendesk] support chat sign-in failed:", error);
+        }
       }
     }
 
