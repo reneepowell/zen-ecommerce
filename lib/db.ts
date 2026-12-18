@@ -21,8 +21,8 @@ export { DEFAULT_CUSTOMER_ID, POINTS_GOAL, VIP_SPEND_GOAL };
  *   local development and resets whenever the process restarts.
  *
  * Mutations compare the current Redis value before replacing the customer
- * snapshot. The same operation can persist an order receipt with the balance
- * and activity update.
+ * snapshot. Each loyalty run keeps its balance, history, and order receipts
+ * together in one separate Redis value.
  */
 
 const REDIS_KEY = "zen:customers:v1";
@@ -188,21 +188,12 @@ function updateCustomer(
 }
 
 const MAX_WRITE_ATTEMPTS = 16;
-// The hash tag keeps the receipt and the legacy customer key in the same Redis slot.
-const ORDER_RECEIPT_PREFIX = `{${REDIS_KEY}}:loyalty-credit:`;
 
-const COMMIT_CUSTOMERS = `
+const COMMIT_SNAPSHOT = `
   if (redis.call("GET", KEYS[1]) or "") ~= ARGV[1] then
     return 0
   end
-  if #KEYS == 1 then
-    redis.call("SET", KEYS[1], ARGV[2])
-  else
-    if redis.call("EXISTS", KEYS[2]) == 1 then
-      return 0
-    end
-    redis.call("MSET", KEYS[1], ARGV[2], KEYS[2], ARGV[3])
-  end
+  redis.call("SET", KEYS[1], ARGV[2], "KEEPTTL")
   return 1
 `;
 
@@ -214,19 +205,14 @@ function customerSnapshot(stored: string | null): Customer[] {
   return customers;
 }
 
-async function commitCustomers(
+async function commitSnapshot(
   redis: Redis,
+  key: string,
   stored: string | null,
-  customers: Customer[],
-  receipt?: { key: string; previousBalance: number },
+  snapshot: Customer[] | LoyaltyRun,
 ): Promise<boolean> {
-  const keys = [REDIS_KEY];
-  const args = [stored ?? "", JSON.stringify(customers)];
-  if (receipt) {
-    keys.push(receipt.key);
-    args.push(String(receipt.previousBalance));
-  }
-  return (await redis.eval<string[], number>(COMMIT_CUSTOMERS, keys, args)) === 1;
+  const args = [stored ?? "", JSON.stringify(snapshot)];
+  return (await redis.eval<string[], number>(COMMIT_SNAPSHOT, [key], args)) === 1;
 }
 
 async function applyUpdate(
@@ -242,7 +228,7 @@ async function applyUpdate(
         const stored = await redis.get<string>(REDIS_KEY);
         const customers = customerSnapshot(stored);
         const result = updateCustomer(customers, wanted, mutate);
-        if (!result || await commitCustomers(redis, stored, customers)) return result;
+        if (!result || await commitSnapshot(redis, REDIS_KEY, stored, customers)) return result;
       }
       console.error("[db] Redis update conflicted repeatedly, falling back to memory");
     } catch (error) {
@@ -253,45 +239,107 @@ async function applyUpdate(
   return updateCustomer(memoryRead(), wanted, mutate);
 }
 
+export const LOYALTY_ELIGIBLE_ORDER = "54321";
+export const LOYALTY_CREDITED_ORDER = "65432";
+export const LOYALTY_BONUS_POINTS = 100;
+
+const LOYALTY_STARTING_POINTS = 5028;
+const LOYALTY_RUN_PREFIX = "zen:loyalty-run:v1:";
+
+interface LoyaltyRun {
+  customer: Customer;
+  creditedOrders: Record<string, number>;
+}
+
+export function isLoyaltyRunId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+
+  return /^[a-f0-9]{24}$/.test(value)
+    || /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+}
+
+function requireLoyaltyRedis(): Redis {
+  const redis = redisClient(false);
+  if (!redis) throw new Error("Durable loyalty storage is not configured");
+  return redis;
+}
+
+function loyaltySnapshot(stored: string): LoyaltyRun {
+  const run: LoyaltyRun = JSON.parse(stored);
+  if (run.customer?.id !== DEFAULT_CUSTOMER_ID
+    || !Number.isSafeInteger(run.customer.points)
+    || !Array.isArray(run.customer.activity)
+    || !Number.isSafeInteger(run.creditedOrders?.[LOYALTY_CREDITED_ORDER])) {
+    throw new Error("Invalid loyalty run");
+  }
+  return run;
+}
+
+export async function createLoyaltyRun(runId: string): Promise<Customer> {
+  const redis = requireLoyaltyRedis();
+  const customer = seed().find(({ id }) => id === DEFAULT_CUSTOMER_ID);
+  if (!customer) throw new Error("Default customer profile is missing");
+
+  customer.points = LOYALTY_STARTING_POINTS;
+  customer.activity.unshift({
+    id: `${customer.id}-order-${LOYALTY_CREDITED_ORDER}`,
+    label: `Order ${LOYALTY_CREDITED_ORDER} bonus points`,
+    points: LOYALTY_BONUS_POINTS,
+    at: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+    source: "webhook",
+  });
+
+  const run: LoyaltyRun = {
+    customer,
+    creditedOrders: { [LOYALTY_CREDITED_ORDER]: LOYALTY_STARTING_POINTS - LOYALTY_BONUS_POINTS },
+  };
+  const key = LOYALTY_RUN_PREFIX + runId;
+  if (await redis.set(key, JSON.stringify(run), { nx: true }) === "OK") return customer;
+
+  const existing = await redis.get<string>(key);
+  if (existing === null) throw new Error("Could not read the existing loyalty run");
+  return loyaltySnapshot(existing).customer;
+}
+
+export async function getLoyaltyRunCustomer(runId: string): Promise<Customer | undefined> {
+  const redis = requireLoyaltyRedis();
+  const stored = await redis.get<string>(LOYALTY_RUN_PREFIX + runId);
+  return stored === null ? undefined : loyaltySnapshot(stored).customer;
+}
+
 export interface OrderCredit {
   status: "credited" | "already_credited";
   previousBalance: number;
   balance: number;
 }
 
-export async function creditOrderPoints(
-  customerId: string,
-  orderNumber: string,
-  points: number,
-): Promise<OrderCredit | undefined> {
-  const redis = redisClient(false);
-  if (!redis) throw new Error("Durable storage is not configured");
-
-  // Independent of the limited Activity history and any dashboard balance reset.
-  const receiptKey = `${ORDER_RECEIPT_PREFIX}${customerId}:${orderNumber}`;
+export async function creditLoyaltyRunOrder(runId: string, orderNumber: string): Promise<OrderCredit | undefined> {
+  const redis = requireLoyaltyRedis();
+  const key = LOYALTY_RUN_PREFIX + runId;
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
-    const [stored, receipt] = await redis.mget<[string | null, string | null]>(REDIS_KEY, receiptKey);
-    const customers = customerSnapshot(stored);
-    const customer = customers.find((record) => record.id === customerId);
-    if (!customer) return undefined;
-    if (!Number.isSafeInteger(customer.points)) throw new Error("Invalid points balance");
+    const stored = await redis.get<string>(key);
+    if (stored === null) return undefined;
 
-    if (receipt !== null) {
-      const previousBalance = Number(receipt);
-      if (!Number.isSafeInteger(previousBalance)) throw new Error("Invalid order receipt");
-      return { status: "already_credited", previousBalance, balance: customer.points };
+    const run = loyaltySnapshot(stored);
+    const { customer, creditedOrders } = run;
+    const receipt = creditedOrders[orderNumber];
+    if (receipt !== undefined) {
+      if (!Number.isSafeInteger(receipt)) throw new Error("Invalid order receipt");
+      return { status: "already_credited", previousBalance: receipt, balance: customer.points };
     }
+    if (orderNumber !== LOYALTY_ELIGIBLE_ORDER) throw new Error("This order cannot be credited");
 
     const previousBalance = customer.points;
-    customer.points += points;
+    customer.points += LOYALTY_BONUS_POINTS;
     if (!Number.isSafeInteger(customer.points)) throw new Error("Invalid resulting points balance");
+    creditedOrders[orderNumber] = previousBalance;
     record(customer, {
       label: `Order ${orderNumber} bonus points`,
-      points,
+      points: LOYALTY_BONUS_POINTS,
       source: "webhook",
     });
 
-    if (await commitCustomers(redis, stored, customers, { key: receiptKey, previousBalance })) {
+    if (await commitSnapshot(redis, key, stored, run)) {
       return { status: "credited", previousBalance, balance: customer.points };
     }
   }

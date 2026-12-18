@@ -10,7 +10,7 @@ import { cn, formatMoney, formatPoints } from "@/lib/utils";
 declare global {
   interface Window {
     // The Zendesk snippet installs this; it's absent until the script loads.
-    zE?: (channel: string, command: string, arg?: unknown) => Promise<void> | void;
+    zE?: (channel: string, command: string, ...args: unknown[]) => Promise<void> | void;
   }
 }
 
@@ -45,8 +45,7 @@ export function SupportWidget() {
 
 function ZendeskWidget({ zendeskKey }: { zendeskKey: string }) {
   const [failed, setFailed] = useState(false);
-  const { customer } = useRewards();
-  const customerId = customer.id;
+  const { activeId: customerId, setSupportCustomer } = useRewards();
 
   // Authenticate the visitor once the snippet is ready, and re-authenticate
   // whenever the demo switches profiles — otherwise the conversation would stay
@@ -77,6 +76,8 @@ function ZendeskWidget({ zendeskKey }: { zendeskKey: string }) {
             else console.warn("[zendesk] no JWT returned; staying anonymous");
           })
           .catch((error) => console.warn("[zendesk] token fetch failed:", error));
+      }, (error: unknown) => {
+        if (!cancelled) setSupportCustomer(error ? null : customerId);
       });
     }
 
@@ -99,7 +100,7 @@ function ZendeskWidget({ zendeskKey }: { zendeskKey: string }) {
     return () => {
       cancelled = true;
     };
-  }, [customerId]);
+  }, [customerId, setSupportCustomer]);
 
   return (
     <>

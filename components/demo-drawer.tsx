@@ -80,16 +80,31 @@ export function DemoDrawer() {
   const {
     customer,
     customers,
+    activeId,
     selectCustomer,
     addPoints,
     addWallet,
     simulateWebhook,
     resetDemo,
+    isLoyaltyRun,
+    startLoyaltyRun,
+    endLoyaltyRun,
     pending,
     error,
   } = useRewards();
 
   const [open, setOpen] = useState(false);
+  const [loyaltyError, setLoyaltyError] = useState<string | null>(null);
+
+  async function launchLoyaltyRun() {
+    setLoyaltyError(null);
+    try {
+      await startLoyaltyRun();
+      setOpen(false);
+    } catch (error) {
+      setLoyaltyError(error instanceof Error ? error.message : "Could not start the loyalty run.");
+    }
+  }
 
   // Below `sm` there isn't room for both panels, so yield to the support widget.
   useEffect(
@@ -135,7 +150,8 @@ export function DemoDrawer() {
               </label>
               <select
                 id="demo-profile"
-                value={customer.id}
+                value={activeId}
+                disabled={pending}
                 onChange={(event) => selectCustomer(event.target.value)}
                 className="w-full appearance-none rounded-lg border border-smoke-600 bg-smoke-900 px-3 py-2 text-sm text-white transition focus:border-smoke-400 focus:outline-none"
               >
@@ -147,6 +163,30 @@ export function DemoDrawer() {
               </select>
             </div>
 
+            {activeId === "carol_foster" ? (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={pending}
+                  onClick={() => void launchLoyaltyRun()}
+                  className="w-full rounded-lg bg-smoke-600 px-3 py-2.5 text-xs font-semibold transition hover:bg-smoke-500 disabled:opacity-50"
+                >
+                  Start loyalty run
+                </button>
+                {isLoyaltyRun ? (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={endLoyaltyRun}
+                    className="w-full text-xs text-smoke-200 underline underline-offset-2"
+                  >
+                    End loyalty run
+                  </button>
+                ) : null}
+                {loyaltyError ? <p role="alert" className="text-xs text-red-200">{loyaltyError}</p> : null}
+              </div>
+            ) : null}
+
             <div>
               <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-smoke-300">
                 Quick actions
@@ -154,7 +194,7 @@ export function DemoDrawer() {
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  disabled={pending}
+                  disabled={pending || isLoyaltyRun}
                   onClick={() => void addPoints(100, "Demo control: +100 points")}
                   className="flex items-center justify-center gap-1.5 rounded-lg bg-smoke-600 px-3 py-2 text-xs font-semibold transition hover:bg-smoke-500 disabled:cursor-not-allowed disabled:opacity-50"
                 >
@@ -163,7 +203,7 @@ export function DemoDrawer() {
                 </button>
                 <button
                   type="button"
-                  disabled={pending}
+                  disabled={pending || isLoyaltyRun}
                   onClick={() => void addWallet(25, "Demo control: +$25 wallet")}
                   className="flex items-center justify-center gap-1.5 rounded-lg bg-smoke-600 px-3 py-2 text-xs font-semibold transition hover:bg-smoke-500 disabled:cursor-not-allowed disabled:opacity-50"
                 >
@@ -175,7 +215,7 @@ export function DemoDrawer() {
 
             <button
               type="button"
-              disabled={pending}
+              disabled={pending || isLoyaltyRun}
               onClick={() => void simulateWebhook()}
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-linear-to-r from-smoke-400 to-smoke-300 px-3 py-2.5 text-xs font-bold text-smoke-900 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -193,7 +233,7 @@ export function DemoDrawer() {
 
             <button
               type="button"
-              disabled={pending}
+              disabled={pending || isLoyaltyRun}
               onClick={() => void resetDemo()}
               className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-smoke-600 px-3 py-2 text-[11px] font-medium text-smoke-200 transition hover:bg-smoke-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
             >

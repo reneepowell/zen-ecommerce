@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import type { Customer, CustomerSummary, UpdateAction } from "@/lib/types";
+import { notifySupportOpened } from "@/lib/support-bus";
 import { formatMoney, formatPoints } from "@/lib/utils";
 
 export interface Toast {
@@ -34,6 +35,10 @@ interface RewardsContextValue {
   addWallet: (amount: number, label?: string) => Promise<void>;
   simulateWebhook: () => Promise<void>;
   resetDemo: () => Promise<void>;
+  isLoyaltyRun: boolean;
+  startLoyaltyRun: () => Promise<void>;
+  endLoyaltyRun: () => void;
+  setSupportCustomer: (id: string | null) => void;
   dismissToast: (id: number) => void;
 }
 
@@ -41,6 +46,8 @@ const RewardsContext = createContext<RewardsContextValue | null>(null);
 
 /** How often we re-read the profile to pick up out-of-band agent writes. */
 const POLL_MS = 2500;
+const LOYALTY_CUSTOMER = "carol_foster";
+const LOYALTY_RUN_STORAGE = "zen-ecommerce:loyalty-run";
 
 export function RewardsProvider({
   initialCustomer,
@@ -59,6 +66,10 @@ export function RewardsProvider({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [isLoyaltyRun, setIsLoyaltyRun] = useState(false);
+  const loyaltyRunRef = useRef<string | null>(null);
+  const supportCustomerRef = useRef<string | null>(null);
+  const startingLoyaltyRun = useRef(false);
 
   const toastSeq = useRef(0);
   /**
@@ -128,20 +139,28 @@ export function RewardsProvider({
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
+    if (activeId === LOYALTY_CUSTOMER) {
+      loyaltyRunRef.current = sessionStorage.getItem(LOYALTY_RUN_STORAGE);
+      if (loyaltyRunRef.current) skipNextAnnounce.current = true;
+    }
 
     async function poll() {
+      const runId = loyaltyRunRef.current;
       try {
-        const res = await fetch(`/api/customer?id=${encodeURIComponent(activeId)}`, {
+        const query = new URLSearchParams({ id: activeId });
+        if (runId) query.set("loyalty_run_id", runId);
+        const res = await fetch(`/api/customer?${query}`, {
           cache: "no-store",
           signal: controller.signal,
         });
         if (!res.ok) throw new Error(`Request failed (${res.status})`);
         const data = await res.json();
-        if (cancelled || !data?.customer) return;
+        if (cancelled || runId !== loyaltyRunRef.current || !data?.customer) return;
         applyCustomer(data.customer, { announce: true });
+        setIsLoyaltyRun(Boolean(runId));
         setError(null);
       } catch (err) {
-        if (cancelled || controller.signal.aborted) return;
+        if (cancelled || controller.signal.aborted || runId !== loyaltyRunRef.current) return;
         setError(err instanceof Error ? err.message : "Could not reach the rewards API.");
       }
     }
@@ -156,12 +175,72 @@ export function RewardsProvider({
     };
   }, [activeId, applyCustomer]);
 
+  const setSupportCustomer = useCallback((id: string | null) => {
+    supportCustomerRef.current = id;
+  }, []);
+
+  const endLoyaltyRun = useCallback(() => {
+    if (!loyaltyRunRef.current) return;
+    loyaltyRunRef.current = null;
+    sessionStorage.removeItem(LOYALTY_RUN_STORAGE);
+    skipNextAnnounce.current = true;
+    setIsLoyaltyRun(false);
+  }, []);
+
   const selectCustomer = useCallback((id: string) => {
     if (id === activeIdRef.current) return;
+    endLoyaltyRun();
+    supportCustomerRef.current = null;
     activeIdRef.current = id;
     skipNextAnnounce.current = true;
     setActiveId(id);
-  }, []);
+  }, [endLoyaltyRun]);
+
+  const startLoyaltyRun = useCallback(async () => {
+    if (startingLoyaltyRun.current) return;
+    const zE = window.zE;
+    if (activeIdRef.current !== LOYALTY_CUSTOMER || supportCustomerRef.current !== LOYALTY_CUSTOMER || !zE) {
+      throw new Error("Wait for Carol’s support chat to connect, then try again.");
+    }
+    startingLoyaltyRun.current = true;
+    setPending(true);
+    try {
+      const conversationId = await new Promise<string>((resolve, reject) => {
+        const timeout = window.setTimeout(() => reject(new Error("Chat took too long to start. Try again.")), 12000);
+        zE("messenger", "newConversation", {}, (error: { message?: string } | null, conversation?: { id: string }) => {
+          window.clearTimeout(timeout);
+          if (error || !conversation?.id) {
+            reject(new Error(error?.message || "Could not start a fresh support chat."));
+            return;
+          }
+          resolve(conversation.id);
+        });
+      });
+      const response = await fetch("/api/customer/loyalty-run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation_id: conversationId }),
+      });
+      const data = await response.json();
+      if (!response.ok || data?.loyalty_run_id !== conversationId || !data?.customer) {
+        throw new Error(data?.error || "Could not prepare Carol’s points history.");
+      }
+      if (activeIdRef.current !== LOYALTY_CUSTOMER || supportCustomerRef.current !== LOYALTY_CUSTOMER) {
+        throw new Error("Select Carol and start a new loyalty run.");
+      }
+
+      loyaltyRunRef.current = conversationId;
+      sessionStorage.setItem(LOYALTY_RUN_STORAGE, conversationId);
+      applyCustomer(data.customer, { announce: false });
+      setIsLoyaltyRun(true);
+      setError(null);
+      zE("messenger:ui", "navigation", { screen: "Conversation", options: { conversationId } });
+      notifySupportOpened();
+    } finally {
+      startingLoyaltyRun.current = false;
+      setPending(false);
+    }
+  }, [applyCustomer]);
 
   /** Shared POST helper: mutates, applies the response, and toasts the delta. */
   const mutate = useCallback(
@@ -170,6 +249,10 @@ export function RewardsProvider({
       body: Record<string, unknown>,
       describe: (delta: number, next: Customer) => Omit<Toast, "id"> | null,
     ) => {
+      if (startingLoyaltyRun.current || loyaltyRunRef.current) {
+        setError("End the loyalty run before making a manual balance update.");
+        return;
+      }
       setPending(true);
       try {
         const res = await fetch(`/api/customer/${endpoint}`, {
@@ -182,6 +265,7 @@ export function RewardsProvider({
         if (!res.ok || !data?.ok) throw new Error(data?.error ?? `Request failed (${res.status})`);
 
         // Apply without announcing, then emit our own richer toast.
+        if (loyaltyRunRef.current) return;
         applyCustomer(data.customer, { announce: false });
         const toast = describe(data.delta, data.customer);
         if (toast) pushToast(toast);
@@ -258,6 +342,7 @@ export function RewardsProvider({
   }, [mutate]);
 
   const resetDemo = useCallback(async () => {
+    if (startingLoyaltyRun.current || loyaltyRunRef.current) return;
     setPending(true);
     try {
       const res = await fetch("/api/reset", { method: "POST", cache: "no-store" });
@@ -293,6 +378,10 @@ export function RewardsProvider({
       addWallet,
       simulateWebhook,
       resetDemo,
+      isLoyaltyRun,
+      startLoyaltyRun,
+      endLoyaltyRun,
+      setSupportCustomer,
       dismissToast,
     }),
     [
@@ -308,6 +397,10 @@ export function RewardsProvider({
       addWallet,
       simulateWebhook,
       resetDemo,
+      isLoyaltyRun,
+      startLoyaltyRun,
+      endLoyaltyRun,
+      setSupportCustomer,
       dismissToast,
     ],
   );

@@ -1,10 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import { readJson } from "@/lib/api";
-import { creditOrderPoints } from "@/lib/db";
-
-const ELIGIBLE_CUSTOMER_ID = "carol_foster";
-const ELIGIBLE_ORDER = "54321";
-const BONUS_POINTS = 100;
+import {
+  DEFAULT_CUSTOMER_ID,
+  LOYALTY_BONUS_POINTS,
+  LOYALTY_CREDITED_ORDER,
+  LOYALTY_ELIGIBLE_ORDER,
+  creditLoyaltyRunOrder,
+  isLoyaltyRunId,
+} from "@/lib/db";
 
 function withoutCredit(status: string, reason: string, httpStatus: number, orderNumber: string | null = null) {
   return Response.json({
@@ -36,22 +39,28 @@ export async function POST(request: Request) {
   if (!/^\d{1,20}$/.test(orderNumber) || typeof body?.customer_id !== "string" || !body.customer_id.trim()) {
     return withoutCredit("invalid_request", "Provide the authenticated customer ID and order number.", 400);
   }
-  if (body.customer_id !== ELIGIBLE_CUSTOMER_ID) {
+  const runId = body.loyalty_run_id;
+  if (!isLoyaltyRunId(runId)) {
+    return withoutCredit("invalid_request", "Start a rewards session before checking this order.", 400, orderNumber);
+  }
+  if (body.customer_id !== DEFAULT_CUSTOMER_ID) {
     return withoutCredit("needs_review", "This customer’s order needs manual review.", 200, orderNumber);
   }
-  if (orderNumber !== ELIGIBLE_ORDER) {
+  if (orderNumber !== LOYALTY_ELIGIBLE_ORDER && orderNumber !== LOYALTY_CREDITED_ORDER) {
     return withoutCredit("needs_review", "This order needs manual review.", 200, orderNumber);
   }
 
   try {
-    const result = await creditOrderPoints(body.customer_id, orderNumber, BONUS_POINTS);
-    if (!result) return withoutCredit("needs_review", "The customer record needs manual review.", 200, orderNumber);
+    const result = await creditLoyaltyRunOrder(runId, orderNumber);
+    if (!result) {
+      return withoutCredit("run_not_found", "The rewards session could not be found.", 404, orderNumber);
+    }
 
     const credited = result.status === "credited";
     return Response.json({
       status: result.status,
       order_number: orderNumber,
-      points_added: credited ? BONUS_POINTS : 0,
+      points_added: credited ? LOYALTY_BONUS_POINTS : 0,
       previous_balance: result.previousBalance,
       balance: result.balance,
       reason: credited ? "The missing bonus points were added." : "The bonus points for this order were already added.",
